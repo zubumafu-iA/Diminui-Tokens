@@ -21,6 +21,7 @@
 #    before any graph construction happens.
 #
 from __future__ import annotations
+import copy
 import json
 import os
 import re
@@ -923,6 +924,85 @@ def prefix_graph_for_global(G: nx.Graph, repo_tag: str) -> nx.Graph:
         data["repo"] = repo_tag
         data.setdefault("local_id", node.split("::", 1)[1])
     return H
+
+
+def derive_repository_tag(graph_path: Path) -> str:
+    """Derive a readable repository tag from a graph path.
+
+    Standard ``<repo>/graphify-out/graph.json`` inputs use the repository
+    directory. Flat JSON inputs use the filename stem instead of the empty tag
+    produced by ``path.parent.parent.name``.
+    """
+    if graph_path.name == "graph.json" and graph_path.parent.name == "graphify-out":
+        return graph_path.parent.parent.resolve().name
+    return graph_path.stem or graph_path.parent.name
+
+
+def _community_identity(value: object) -> str:
+    """Return a stable, sortable identity for a repository-local community id."""
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    except TypeError:
+        return repr(value)
+
+
+def compose_repository_graphs(tagged_graphs: list[tuple[str, nx.Graph]]) -> nx.Graph:
+    """Compose repository graphs without conflating repository-local identity.
+
+    Node and hyperedge ids are namespaced by repository tag. Community ids are
+    remapped deterministically into one non-overlapping integer range while
+    preserving each repository's existing partition.
+    """
+    tags = [tag for tag, _graph in tagged_graphs]
+    invalid_tags = [tag for tag in tags if not tag or "::" in tag]
+    if invalid_tags:
+        raise ValueError("repository tags must be non-empty and cannot contain '::'")
+    duplicate_tags = sorted({tag for tag in tags if tags.count(tag) > 1})
+    if duplicate_tags:
+        raise ValueError(
+            "duplicate repository tag(s): " + ", ".join(repr(tag) for tag in duplicate_tags)
+        )
+
+    community_keys = {
+        (tag, _community_identity(data["community"]))
+        for tag, graph in tagged_graphs
+        for _node, data in graph.nodes(data=True)
+        if data.get("community") is not None
+    }
+    community_ids = {
+        key: community_id for community_id, key in enumerate(sorted(community_keys))
+    }
+
+    merged = nx.Graph()
+    merged_hyperedges: list = []
+    for tag, source_graph in tagged_graphs:
+        graph = source_graph if type(source_graph) is nx.Graph else nx.Graph(source_graph)
+        prefixed = prefix_graph_for_global(graph, tag)
+
+        for _node, data in prefixed.nodes(data=True):
+            local_community = data.get("community")
+            if local_community is not None:
+                merged_community = community_ids[(tag, _community_identity(local_community))]
+                data["community"] = merged_community
+                if data.get("community_name") == f"Community {local_community}":
+                    data["community_name"] = f"Community {merged_community}"
+
+        for raw_hyperedge in graph.graph.get("hyperedges", []) or []:
+            hyperedge = copy.deepcopy(raw_hyperedge)
+            if not isinstance(hyperedge, dict):
+                merged_hyperedges.append(hyperedge)
+                continue
+            _normalize_hyperedge_members(hyperedge)
+            if hyperedge.get("id") is not None:
+                hyperedge["id"] = f"{tag}::{hyperedge['id']}"
+            if isinstance(hyperedge.get("nodes"), list):
+                hyperedge["nodes"] = [f"{tag}::{node}" for node in hyperedge["nodes"]]
+            merged_hyperedges.append(hyperedge)
+
+        merged = nx.compose(merged, prefixed)
+
+    merged.graph["hyperedges"] = merged_hyperedges
+    return merged
 
 
 def prune_repo_from_graph(G: nx.Graph, repo_tag: str) -> int:
